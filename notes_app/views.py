@@ -758,15 +758,10 @@ def group_chat(request, pk):
     if not group.user_set.filter(pk=request.user.pk).exists():
         messages.error(request, 'Ти не є членом цієї групи.')
         return redirect('notes_app:group_list')
-    try:
-        return render(request, 'notes_app/group_chat.html', {'group': group})
-    except Exception as _e:
-        import traceback, sys
-        tb = traceback.format_exc()
-        print(f"[VIEW ERROR group_chat] {_e}", flush=True)
-        print(tb, flush=True)
-        from django.http import HttpResponse
-        return HttpResponse(f"<pre>{tb}</pre>", status=500, content_type='text/html')
+    # Жодного try/except з поверненням traceback у відповідь тут бути не має:
+    # стек трейс у браузері — це розкриття внутрішньої структури застосунку.
+    # Помилки рендеру обробляє стандартний механізм Django (і логування).
+    return render(request, 'notes_app/group_chat.html', {'group': group})
 
 
 # ── Reminders API ─────────────────────────────────────────────────────────────
