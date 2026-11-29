@@ -1,7 +1,7 @@
+from django.conf import settings
 from django.contrib import admin
 from django.contrib.auth import views as auth_views
 from django.urls import path, include
-from debug_toolbar.toolbar import debug_toolbar_urls
 from rest_framework.routers import DefaultRouter
 
 from notes_app.api import NoteViewSet
@@ -16,4 +16,13 @@ urlpatterns = [
     # Django built-in auth: login, logout, password change
     path("accounts/", include("django.contrib.auth.urls")),
     path("", include("notes_app.urls", namespace="notes_app")),
-] + debug_toolbar_urls()
+]
+
+# Debug Toolbar — тільки в DEBUG, і імпорт теж тільки тут: якщо застосунку
+# немає в INSTALLED_APPS, імпорт його моделей валить навіть manage.py check
+# (RuntimeError: модель без app_label). Це пара до settings.py, де toolbar
+# додається в INSTALLED_APPS/MIDDLEWARE лише за DEBUG.
+if settings.DEBUG:
+    from debug_toolbar.toolbar import debug_toolbar_urls
+
+    urlpatterns += debug_toolbar_urls()
