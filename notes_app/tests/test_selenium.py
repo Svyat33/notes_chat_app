@@ -80,12 +80,11 @@ SELENIUM_REMOTE_URL = os.environ.get("SELENIUM_REMOTE_URL")
 _WEB_HOST = os.environ.get("WEB_HOST", "")
 
 # ALLOWED_HOSTS для LiveServer-тестів: браузер ходить на Host: WEB_HOST,
-# і Django має цей хост дозволити. Для StaticLiveServer (той самий процес)
-# це робить міксин у setUpClass, але ChannelsLiveServerTestCase запускає
-# Daphne ОКРЕМИМ процесом, який читає settings зі змінних середовища —
-# правка settings у цьому процесі туди не доходить. Тому WEB_HOST
-# дописується в DJANGO_ALLOWED_HOSTS тут, на імпорті модуля, —
-# до того, як Daphne стартує в setUpClass.
+# і Django має цей хост дозволити. Розклад по механізмах:
+#   - StaticLiveServer (той самий процес) — міксин у setUpClass;
+#   - Daphne на Linux — fork(), хост додається в самій WS-класі до форку;
+#   - Daphne на spawn-платформах перечитує settings з env — для неї
+#     WEB_HOST дописується в DJANGO_ALLOWED_HOSTS тут, на імпорті модуля.
 if _WEB_HOST:
     _hosts = [
         h.strip()
@@ -569,10 +568,20 @@ class SeleniumWebSocketChatTest(_DockerLiveServerMixin, ChannelsLiveServerTestCa
         from django.conf import settings as _s
         _was_debug = _s.DEBUG
         _s.DEBUG = True
+        # Та сама історія з ALLOWED_HOSTS: форк успадковує settings як вони є
+        # НА МОМЕНТ форку, а браузер ходить на Host: WEB_HOST
+        # (host.docker.internal). Відколи ALLOWED_HOSTS — явний список,
+        # без цього рядка Daphne віддає DisallowedHost на всі сторінки чату.
+        # (Правки os.environ і міксину тут не працюють: форк не перечитує
+        # ані env, ані settings після старту.)
+        _was_allowed_hosts = list(_s.ALLOWED_HOSTS)
+        if _WEB_HOST and _WEB_HOST not in _s.ALLOWED_HOSTS:
+            _s.ALLOWED_HOSTS = _was_allowed_hosts + [_WEB_HOST]
         try:
             super().setUpClass()  # forks DaphneProcess here
         finally:
             _s.DEBUG = _was_debug
+            _s.ALLOWED_HOSTS = _was_allowed_hosts
         if SELENIUM_AVAILABLE:
             cls.driver = _make_headless_driver()
             cls.driver.implicitly_wait(10)
