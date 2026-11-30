@@ -1229,9 +1229,8 @@ class SharedUserConsistencyTest(ItemPermissionsBase):
         self.assertEqual(resp.status_code, 302)
         self.assertTrue(self.todo.items.filter(text="Яйця").exists())
 
-    def test_demonstrates_shared_cannot_delete_item_they_can_toggle_and_add(self):
-        # ПОЛОМАНО: додавати й тогглити shared-користувачу можна,
-        # видаляти — ні (delete фільтрує тільки власника).
+    def test_shared_can_delete_todo_item(self):
+        # Collaborator видаляє айтеми на тих самих правах, що додає й тогглить.
         self.client.force_login(self.shared)
         resp = self.client.post(
             reverse("notes_app:todo_item_delete", args=[self.todo_item.pk])
@@ -1239,14 +1238,37 @@ class SharedUserConsistencyTest(ItemPermissionsBase):
         self.assertEqual(resp.status_code, 302)
         self.assertFalse(TodoItem.objects.filter(pk=self.todo_item.pk).exists())
 
-    def test_demonstrates_shared_cannot_delete_shop_item_they_can_toggle(self):
-        # ПОЛОМАНО: та сама невідповідність у shopping-списках.
+    def test_shared_can_delete_shop_item(self):
         self.client.force_login(self.shared)
         resp = self.client.post(
             reverse("notes_app:shop_item_delete", args=[self.shop_item.pk])
         )
         self.assertEqual(resp.status_code, 302)
         self.assertFalse(ShopItem.objects.filter(pk=self.shop_item.pk).exists())
+
+
+class ListOwnershipTest(ItemPermissionsBase):
+    """Список як ціле — тільки власник: запрошений його не видаляє
+    і доступ далі не роздає."""
+
+    def test_shared_cannot_delete_todo_list(self):
+        self.client.force_login(self.shared)
+        self.client.post(reverse("notes_app:todo_delete", args=[self.todo.pk]))
+        self.assertTrue(TodoList.objects.filter(pk=self.todo.pk).exists())
+
+    def test_shared_cannot_delete_shopping_list(self):
+        self.client.force_login(self.shared)
+        self.client.post(reverse("notes_app:shopping_delete", args=[self.shop.pk]))
+        self.assertTrue(ShoppingList.objects.filter(pk=self.shop.pk).exists())
+
+    def test_shared_cannot_share_todo_list(self):
+        self.client.force_login(self.shared)
+        resp = self.client.post(
+            reverse("notes_app:todo_share", args=[self.todo.pk]),
+            {"username": "stranger"},
+        )
+        self.assertEqual(resp.status_code, 404)
+        self.assertFalse(self.todo.shared_with.filter(username="stranger").exists())
 
 
 class GroupShoppingListPermissionsTest(TestCase):
@@ -1267,9 +1289,8 @@ class GroupShoppingListPermissionsTest(TestCase):
         resp = self.client.get(reverse("notes_app:shopping_list"))
         self.assertContains(resp, "Сімейні покупки")
 
-    def test_demonstrates_group_member_cannot_toggle_group_item(self):
-        # ПОЛОМАНО: список груповий і учасник його бачить, але toggle-view
-        # перевіряє тільки власника і shared_with — учасник групи отримує 404.
+    def test_group_member_can_toggle_group_item(self):
+        # Учасник групи — collaborator групового списку: тоггл працює.
         self.client.force_login(self.member)
         resp = self.client.post(
             reverse("notes_app:shop_item_toggle", args=[self.item.pk])
@@ -1277,3 +1298,20 @@ class GroupShoppingListPermissionsTest(TestCase):
         self.assertEqual(resp.status_code, 302)
         self.item.refresh_from_db()
         self.assertTrue(self.item.is_purchased)
+
+    def test_group_member_can_add_item_to_group_list(self):
+        self.client.force_login(self.member)
+        resp = self.client.post(
+            reverse("notes_app:shop_item_add", args=[self.shop.pk]),
+            {"name": "Молоко"},
+        )
+        self.assertEqual(resp.status_code, 302)
+        self.assertTrue(self.shop.items.filter(name="Молоко").exists())
+
+    def test_group_member_can_delete_group_item(self):
+        self.client.force_login(self.member)
+        resp = self.client.post(
+            reverse("notes_app:shop_item_delete", args=[self.item.pk])
+        )
+        self.assertEqual(resp.status_code, 302)
+        self.assertFalse(ShopItem.objects.filter(pk=self.item.pk).exists())
