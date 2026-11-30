@@ -28,6 +28,8 @@ on:
   workflow_dispatch:   # кнопка "Run workflow" в GitHub UI → Actions
 
 # ── Jobs ──────────────────────────────────────────────────────────────────────
+env:
+  SECRET_KEY: ci-only-secret-key-not-used-in-production
 jobs:
 
   # ── Job 1: Unit + Integration + WebSocket Consumer тести ──────────────────────

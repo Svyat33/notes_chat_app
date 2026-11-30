@@ -79,6 +79,24 @@ SELENIUM_REMOTE_URL = os.environ.get("SELENIUM_REMOTE_URL")
 # Локально: порожній рядок (server bind = 0.0.0.0 не потрібен, Selenium у тому ж процесі).
 _WEB_HOST = os.environ.get("WEB_HOST", "")
 
+# ALLOWED_HOSTS для LiveServer-тестів: браузер ходить на Host: WEB_HOST,
+# і Django має цей хост дозволити. Розклад по механізмах:
+#   - StaticLiveServer (той самий процес) — міксин у setUpClass;
+#   - Daphne на Linux — fork(), хост додається в самій WS-класі до форку;
+#   - Daphne на spawn-платформах перечитує settings з env — для неї
+#     WEB_HOST дописується в DJANGO_ALLOWED_HOSTS тут, на імпорті модуля.
+if _WEB_HOST:
+    _hosts = [
+        h.strip()
+        for h in os.environ.get(
+            "DJANGO_ALLOWED_HOSTS", "localhost,127.0.0.1"
+        ).split(",")
+        if h.strip()
+    ]
+    if _WEB_HOST not in _hosts:
+        _hosts.append(_WEB_HOST)
+    os.environ["DJANGO_ALLOWED_HOSTS"] = ",".join(_hosts)
+
 
 def _make_headless_driver():
     """
@@ -138,6 +156,17 @@ class _DockerLiveServerMixin:
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
+        # LiveServer отримує запити з заголовком Host: WEB_HOST
+        # (host.docker.internal у CI). Відколи ALLOWED_HOSTS у settings —
+        # явний список, а не ['*'], цей хост треба дозволити на час тестів.
+        # Саме на час тестів: робочі settings не чіпаємо, після класу
+        # повертаємо список як був (див. tearDownClass).
+        from django.conf import settings as _dj_settings
+        cls._orig_allowed_hosts = list(_dj_settings.ALLOWED_HOSTS)
+        _dj_settings.ALLOWED_HOSTS = cls._orig_allowed_hosts + [
+            h for h in (_WEB_HOST, 'testserver')
+            if h and h not in cls._orig_allowed_hosts
+        ]
         if _WEB_HOST:
             cls.host = _WEB_HOST
             # ChannelsLiveServerTestCase pre-computes live_server_url as a string
@@ -148,6 +177,12 @@ class _DockerLiveServerMixin:
                 cls.live_server_url = cls.live_server_url.replace(
                     '0.0.0.0', _WEB_HOST, 1
                 )
+
+    @classmethod
+    def tearDownClass(cls):
+        from django.conf import settings as _dj_settings
+        _dj_settings.ALLOWED_HOSTS = cls._orig_allowed_hosts
+        super().tearDownClass()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -533,10 +568,20 @@ class SeleniumWebSocketChatTest(_DockerLiveServerMixin, ChannelsLiveServerTestCa
         from django.conf import settings as _s
         _was_debug = _s.DEBUG
         _s.DEBUG = True
+        # Та сама історія з ALLOWED_HOSTS: форк успадковує settings як вони є
+        # НА МОМЕНТ форку, а браузер ходить на Host: WEB_HOST
+        # (host.docker.internal). Відколи ALLOWED_HOSTS — явний список,
+        # без цього рядка Daphne віддає DisallowedHost на всі сторінки чату.
+        # (Правки os.environ і міксину тут не працюють: форк не перечитує
+        # ані env, ані settings після старту.)
+        _was_allowed_hosts = list(_s.ALLOWED_HOSTS)
+        if _WEB_HOST and _WEB_HOST not in _s.ALLOWED_HOSTS:
+            _s.ALLOWED_HOSTS = _was_allowed_hosts + [_WEB_HOST]
         try:
             super().setUpClass()  # forks DaphneProcess here
         finally:
             _s.DEBUG = _was_debug
+            _s.ALLOWED_HOSTS = _was_allowed_hosts
         if SELENIUM_AVAILABLE:
             cls.driver = _make_headless_driver()
             cls.driver.implicitly_wait(10)

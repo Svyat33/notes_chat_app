@@ -8,19 +8,38 @@ Django settings — notes_chat_app
 """
 
 import os
-import re
 from pathlib import Path
+
+from django.core.exceptions import ImproperlyConfigured
+
+from .db_url import parse_database_url
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
-SECRET_KEY = os.environ.get(
-    "SECRET_KEY",
-    "django-insecure-crispy-notes-dev-key-change-in-production",
-)
-
 DEBUG = os.environ.get("DJANGO_DEBUG", "0") == "1"
 
-ALLOWED_HOSTS = ['*']
+# SECRET_KEY береться тільки з оточення. Fallback існує лише для локальної
+# розробки (DEBUG=1): застосунок, який мовчки стартує в production з відомим
+# усім ключем із репозиторію, — це не застосунок, а відкрита брама.
+SECRET_KEY = os.environ.get("SECRET_KEY")
+if not SECRET_KEY:
+    if DEBUG:
+        SECRET_KEY = "django-insecure-dev-only-key-do-not-use-in-production"
+    else:
+        raise ImproperlyConfigured(
+            "SECRET_KEY не встановлено. Задай SECRET_KEY у середовищі "
+            "(або увімкни DJANGO_DEBUG=1 тільки для локальної розробки)."
+        )
+
+# ALLOWED_HOSTS — явний список з оточення, а не ['*'].
+# '*' вимикає перевірку Host-заголовка і відкриває host header injection.
+ALLOWED_HOSTS = [
+    host.strip()
+    for host in os.environ.get(
+        "DJANGO_ALLOWED_HOSTS", "localhost,127.0.0.1"
+    ).split(",")
+    if host.strip()
+]
 
 # CSRF_TRUSTED_ORIGINS — дозволені origins для HTTPS POST-запитів.
 # Потрібно коли запити йдуть через зворотній проксі (ngrok, nginx) по HTTPS:
@@ -50,8 +69,7 @@ INSTALLED_APPS = [
     # ── Crispy Forms ────────────────────────────────────────────────────────────
     "crispy_forms",       # core: FormHelper, Layout objects
     "crispy_bootstrap5",  # Bootstrap5 template pack
-    # ── Debug ────────────────────────────────────────────────────────────────────
-    "debug_toolbar",
+    # ── Debug Toolbar НЕ тут: він додається нижче, тільки коли DEBUG=1 ─────────
     # ── Django Channels (WebSocket) ──────────────────────────────────────────────
     # Потрібно оголосити ДО notes_app — Channels перевизначає Django ASGI handler.
     # pip install channels>=4.0
@@ -63,6 +81,11 @@ INSTALLED_APPS = [
     "notes_app",
 ]
 
+# Debug Toolbar існує тільки в режимі розробки: у production його панелі
+# показують SQL, settings і стек — тобто карту застосунку для атакуючого.
+if DEBUG:
+    INSTALLED_APPS.append("debug_toolbar")
+
 # ── Crispy Forms Config ──────────────────────────────────────────────────────────
 # Tells crispy-forms which HTML/CSS to generate
 CRISPY_ALLOWED_TEMPLATE_PACKS = "bootstrap5"
@@ -73,7 +96,6 @@ MIDDLEWARE = [
     # і HSTS headers. Якщо стоїть не першим, ці заголовки не застосовуються
     # до відповідей від попередніх middleware (наприклад, debug traceback).
     "django.middleware.security.SecurityMiddleware",
-    "debug_toolbar.middleware.DebugToolbarMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
     "django.middleware.common.CommonMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
@@ -86,6 +108,8 @@ if DEBUG:
     # DebugExceptionMiddleware повертає HTML з traceback у відповідь на 500.
     # Прийнятно лише в режимі DEBUG — в production розкриває внутрішній стек.
     MIDDLEWARE.insert(0, "notes_project.middleware.DebugExceptionMiddleware")
+    # Debug Toolbar middleware — теж тільки DEBUG (див. INSTALLED_APPS вище).
+    MIDDLEWARE.insert(2, "debug_toolbar.middleware.DebugToolbarMiddleware")
 
 INTERNAL_IPS = ["127.0.0.1"]
 
@@ -143,23 +167,20 @@ MESSAGE_TAGS = {
 
 _DATABASE_URL = os.environ.get("DATABASE_URL")
 if not _DATABASE_URL:
-    raise Exception("DATABASE_URL не встановлено. Запускай через docker compose.")
+    raise ImproperlyConfigured(
+        "DATABASE_URL не встановлено. Запускай через docker compose "
+        "або задай DATABASE_URL, наприклад "
+        "postgres://user:password@localhost:5432/notes_db"
+    )
 
-_m = re.match(r"postgres://([^:]+):([^@]+)@([^:]+):(\d+)/(.+)", _DATABASE_URL)
-DATABASES = {
-    "default": {
-        "ENGINE": "django.db.backends.postgresql",
-        "NAME": _m.group(5),
-        "USER": _m.group(1),
-        "PASSWORD": _m.group(2),
-        "HOST": _m.group(3),
-        "PORT": _m.group(4),
-        # CONN_MAX_AGE = 0: вимикаємо persistent DB connections.
-        # В async-режимі одне з'єднання може бути використане одночасно
-        # кількома coroutines, що призводить до race conditions.
-        "CONN_MAX_AGE": 0,
-    }
-}
+# Розбір URL — не regex, а стандартний urllib.parse (див. notes_project/db_url.py).
+# Regex тут мовчки спотворював пароль зі спецсимволами і не розумів схему
+# postgresql://, яку віддають більшість хостингів.
+DATABASES = {"default": parse_database_url(_DATABASE_URL)}
+# CONN_MAX_AGE = 0: вимикаємо persistent DB connections.
+# В async-режимі одне з'єднання може бути використане одночасно
+# кількома coroutines, що призводить до race conditions.
+DATABASES["default"]["CONN_MAX_AGE"] = 0
 
 # ── Channel Layers (Django Channels pub/sub) ──────────────────────────────────
 #

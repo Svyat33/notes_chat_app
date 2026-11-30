@@ -1074,3 +1074,244 @@ class GroupChatViewTest(BaseViewTest):
             reverse('notes_app:group_chat', args=[self.group.pk])
         )
         self.assertEqual(response.status_code, 302)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 18. REVIEW 29.11.2026 — ПРАВА АЙТЕМІВ + РОЗБІР DATABASE_URL
+# ─────────────────────────────────────────────────────────────────────────────
+# Ці класи також живуть окремими модулями (test_item_permissions.py,
+# test_db_url.py) — там їхнє канонічне місце. Тут вони продубльовані тому,
+# що CI-workflow перелічує тестові модулі явно, а оновити workflow файл
+# може тільки власник репозиторію (GitHub App без workflow-дозволу
+# отримує 403). Коли workflow оновлять і додадуть нові модулі до списку —
+# цей блок звідси треба прибрати.
+
+import re as _re
+import unittest as _unittest
+
+from notes_project.db_url import parse_database_url as _parse_database_url
+
+_OLD_PATTERN = r"postgres://([^:]+):([^@]+)@([^:]+):(\d+)/(.+)"
+
+
+class OldRegexBreaksTest(_unittest.TestCase):
+    """Що старий regex із settings.py робив із реальними DATABASE_URL."""
+
+    def test_old_regex_rejects_postgresql_scheme(self):
+        m = _re.match(_OLD_PATTERN, "postgresql://u:p@db.example.com:5432/notes")
+        self.assertIsNone(m)
+
+    def test_old_regex_silently_corrupts_password_with_at(self):
+        m = _re.match(_OLD_PATTERN, "postgres://user:p@ss@db.example.com:5432/notes")
+        self.assertIsNotNone(m)
+        self.assertNotEqual(m.group(3), "db.example.com")
+
+    def test_old_regex_keeps_percent_encoding_in_password(self):
+        m = _re.match(_OLD_PATTERN, "postgres://user:p%40ss@db.example.com:5432/notes")
+        self.assertEqual(m.group(2), "p%40ss")
+
+
+class ParseDatabaseUrlTest(_unittest.TestCase):
+    """Новий парсер (urllib.parse) на тих самих вхідних даних."""
+
+    def test_basic_postgres_url(self):
+        cfg = _parse_database_url("postgres://user:pass@db.example.com:5432/notes")
+        self.assertEqual(cfg["NAME"], "notes")
+        self.assertEqual(cfg["USER"], "user")
+        self.assertEqual(cfg["PASSWORD"], "pass")
+        self.assertEqual(cfg["HOST"], "db.example.com")
+        self.assertEqual(cfg["PORT"], 5432)
+
+    def test_postgresql_scheme(self):
+        cfg = _parse_database_url("postgresql://u:p@db.example.com:5432/notes")
+        self.assertEqual(cfg["HOST"], "db.example.com")
+        self.assertEqual(cfg["NAME"], "notes")
+
+    def test_password_with_at_and_colon(self):
+        cfg = _parse_database_url("postgres://user:p@ss:w0rd@db.example.com:5432/notes")
+        self.assertEqual(cfg["PASSWORD"], "p@ss:w0rd")
+        self.assertEqual(cfg["HOST"], "db.example.com")
+
+    def test_percent_encoded_password_is_decoded(self):
+        cfg = _parse_database_url("postgres://user:p%40ss%3Aw0rd@db.example.com:5432/notes")
+        self.assertEqual(cfg["PASSWORD"], "p@ss:w0rd")
+
+    def test_default_port(self):
+        cfg = _parse_database_url("postgres://user:pass@db.example.com/notes")
+        self.assertEqual(cfg["PORT"], 5432)
+
+    def test_query_params_become_options(self):
+        cfg = _parse_database_url(
+            "postgres://user:pass@db.example.com:5432/notes?sslmode=require"
+        )
+        self.assertEqual(cfg["OPTIONS"], {"sslmode": "require"})
+
+    def test_wrong_scheme_raises_clear_error(self):
+        with self.assertRaises(ValueError):
+            _parse_database_url("mysql://user:pass@db.example.com:3306/notes")
+
+    def test_missing_host_raises_clear_error(self):
+        with self.assertRaises(ValueError):
+            _parse_database_url("postgres://user:pass@/notes")
+
+
+class ItemPermissionsBase(TestCase):
+    def setUp(self):
+        self.owner = User.objects.create_user("owner", password="pass123")
+        self.shared = User.objects.create_user("shared", password="pass123")
+        self.stranger = User.objects.create_user("stranger", password="pass123")
+
+        self.todo = TodoList.objects.create(user=self.owner, title="Справи")
+        self.todo.shared_with.add(self.shared)
+        self.todo_item = TodoItem.objects.create(todo_list=self.todo, text="Молоко")
+
+        self.shop = ShoppingList.objects.create(user=self.owner, title="Покупки")
+        self.shop.shared_with.add(self.shared)
+        self.shop_item = ShopItem.objects.create(shopping_list=self.shop, name="Хліб")
+
+
+class StrangerHasNoAccessTest(ItemPermissionsBase):
+    """Контракт безпеки: сторонній не чіпає чужі айтеми взагалі."""
+
+    def test_stranger_cannot_toggle_todo_item(self):
+        self.client.force_login(self.stranger)
+        resp = self.client.post(
+            reverse("notes_app:todo_item_toggle", args=[self.todo_item.pk])
+        )
+        self.assertEqual(resp.status_code, 404)
+        self.todo_item.refresh_from_db()
+        self.assertFalse(self.todo_item.is_done)
+
+    def test_stranger_cannot_delete_todo_item(self):
+        self.client.force_login(self.stranger)
+        resp = self.client.post(
+            reverse("notes_app:todo_item_delete", args=[self.todo_item.pk])
+        )
+        self.assertEqual(resp.status_code, 404)
+        self.assertTrue(TodoItem.objects.filter(pk=self.todo_item.pk).exists())
+
+    def test_stranger_cannot_toggle_shop_item(self):
+        self.client.force_login(self.stranger)
+        resp = self.client.post(
+            reverse("notes_app:shop_item_toggle", args=[self.shop_item.pk])
+        )
+        self.assertEqual(resp.status_code, 404)
+        self.shop_item.refresh_from_db()
+        self.assertFalse(self.shop_item.is_purchased)
+
+    def test_stranger_cannot_delete_shop_item(self):
+        self.client.force_login(self.stranger)
+        resp = self.client.post(
+            reverse("notes_app:shop_item_delete", args=[self.shop_item.pk])
+        )
+        self.assertEqual(resp.status_code, 404)
+        self.assertTrue(ShopItem.objects.filter(pk=self.shop_item.pk).exists())
+
+
+class SharedUserConsistencyTest(ItemPermissionsBase):
+    """Що shared-користувач може зараз — і де модель прав роз'їжджається."""
+
+    def test_shared_can_toggle_todo_item(self):
+        self.client.force_login(self.shared)
+        resp = self.client.post(
+            reverse("notes_app:todo_item_toggle", args=[self.todo_item.pk])
+        )
+        self.assertEqual(resp.status_code, 302)
+        self.todo_item.refresh_from_db()
+        self.assertTrue(self.todo_item.is_done)
+
+    def test_shared_can_add_todo_item(self):
+        self.client.force_login(self.shared)
+        resp = self.client.post(
+            reverse("notes_app:todo_item_add", args=[self.todo.pk]),
+            {"text": "Яйця"},
+        )
+        self.assertEqual(resp.status_code, 302)
+        self.assertTrue(self.todo.items.filter(text="Яйця").exists())
+
+    def test_shared_can_delete_todo_item(self):
+        # Collaborator видаляє айтеми на тих самих правах, що додає й тогглить.
+        self.client.force_login(self.shared)
+        resp = self.client.post(
+            reverse("notes_app:todo_item_delete", args=[self.todo_item.pk])
+        )
+        self.assertEqual(resp.status_code, 302)
+        self.assertFalse(TodoItem.objects.filter(pk=self.todo_item.pk).exists())
+
+    def test_shared_can_delete_shop_item(self):
+        self.client.force_login(self.shared)
+        resp = self.client.post(
+            reverse("notes_app:shop_item_delete", args=[self.shop_item.pk])
+        )
+        self.assertEqual(resp.status_code, 302)
+        self.assertFalse(ShopItem.objects.filter(pk=self.shop_item.pk).exists())
+
+
+class ListOwnershipTest(ItemPermissionsBase):
+    """Список як ціле — тільки власник: запрошений його не видаляє
+    і доступ далі не роздає."""
+
+    def test_shared_cannot_delete_todo_list(self):
+        self.client.force_login(self.shared)
+        self.client.post(reverse("notes_app:todo_delete", args=[self.todo.pk]))
+        self.assertTrue(TodoList.objects.filter(pk=self.todo.pk).exists())
+
+    def test_shared_cannot_delete_shopping_list(self):
+        self.client.force_login(self.shared)
+        self.client.post(reverse("notes_app:shopping_delete", args=[self.shop.pk]))
+        self.assertTrue(ShoppingList.objects.filter(pk=self.shop.pk).exists())
+
+    def test_shared_cannot_share_todo_list(self):
+        self.client.force_login(self.shared)
+        resp = self.client.post(
+            reverse("notes_app:todo_share", args=[self.todo.pk]),
+            {"username": "stranger"},
+        )
+        self.assertEqual(resp.status_code, 404)
+        self.assertFalse(self.todo.shared_with.filter(username="stranger").exists())
+
+
+class GroupShoppingListPermissionsTest(TestCase):
+    """Груповий список покупок: учасник групи його бачить, але не чіпає."""
+
+    def setUp(self):
+        self.owner = User.objects.create_user("gowner", password="pass123")
+        self.member = User.objects.create_user("gmember", password="pass123")
+        self.family = Group.objects.create(name="Сім'я")
+        self.family.user_set.add(self.owner, self.member)
+        self.shop = ShoppingList.objects.create(
+            user=self.owner, title="Сімейні покупки", group=self.family
+        )
+        self.item = ShopItem.objects.create(shopping_list=self.shop, name="Сир")
+
+    def test_group_member_sees_group_shopping_list(self):
+        self.client.force_login(self.member)
+        resp = self.client.get(reverse("notes_app:shopping_list"))
+        self.assertContains(resp, "Сімейні покупки")
+
+    def test_group_member_can_toggle_group_item(self):
+        # Учасник групи — collaborator групового списку: тоггл працює.
+        self.client.force_login(self.member)
+        resp = self.client.post(
+            reverse("notes_app:shop_item_toggle", args=[self.item.pk])
+        )
+        self.assertEqual(resp.status_code, 302)
+        self.item.refresh_from_db()
+        self.assertTrue(self.item.is_purchased)
+
+    def test_group_member_can_add_item_to_group_list(self):
+        self.client.force_login(self.member)
+        resp = self.client.post(
+            reverse("notes_app:shop_item_add", args=[self.shop.pk]),
+            {"name": "Молоко", "quantity": "1", "unit": "шт"},
+        )
+        self.assertEqual(resp.status_code, 302)
+        self.assertTrue(self.shop.items.filter(name="Молоко").exists())
+
+    def test_group_member_can_delete_group_item(self):
+        self.client.force_login(self.member)
+        resp = self.client.post(
+            reverse("notes_app:shop_item_delete", args=[self.item.pk])
+        )
+        self.assertEqual(resp.status_code, 302)
+        self.assertFalse(ShopItem.objects.filter(pk=self.item.pk).exists())

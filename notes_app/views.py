@@ -415,7 +415,9 @@ def todo_item_add(request, list_pk):
 def todo_item_toggle(request, pk):
     item = get_object_or_404(TodoItem, pk=pk)
     todo = item.todo_list
-    if todo.user != request.user and not todo.shared_with.filter(pk=request.user.pk).exists():
+    # Права на айтеми — тільки через selectors.user_can_edit_todo_items:
+    # єдина модель collaborator'а, а не локальна перевірка в кожній view.
+    if not selectors.user_can_edit_todo_items(request.user, todo):
         raise Http404
     if request.method == 'POST':
         services.toggle_todo_item(item)
@@ -424,7 +426,9 @@ def todo_item_toggle(request, pk):
 
 @login_required
 def todo_item_delete(request, pk):
-    item = get_object_or_404(TodoItem, pk=pk, todo_list__user=request.user)
+    item = get_object_or_404(TodoItem, pk=pk)
+    if not selectors.user_can_edit_todo_items(request.user, item.todo_list):
+        raise Http404
     list_pk = item.todo_list_id
     if request.method == 'POST':
         services.delete_todo_item(item)
@@ -575,7 +579,9 @@ def shop_item_add(request, list_pk):
 def shop_item_toggle(request, pk):
     item = get_object_or_404(ShopItem, pk=pk)
     sl = item.shopping_list
-    if sl.user != request.user and not sl.shared_with.filter(pk=request.user.pk).exists():
+    # Collaborator для shopping — власник, shared або учасник групи списку
+    # (selectors.user_can_edit_shopping_items). Раніше група тут губилася.
+    if not selectors.user_can_edit_shopping_items(request.user, sl):
         raise Http404
     if request.method == 'POST':
         services.toggle_shop_item_purchased(item)
@@ -584,7 +590,9 @@ def shop_item_toggle(request, pk):
 
 @login_required
 def shop_item_delete(request, pk):
-    item = get_object_or_404(ShopItem, pk=pk, shopping_list__user=request.user)
+    item = get_object_or_404(ShopItem, pk=pk)
+    if not selectors.user_can_edit_shopping_items(request.user, item.shopping_list):
+        raise Http404
     list_pk = item.shopping_list_id
     if request.method == 'POST':
         services.delete_shop_item(item)
@@ -758,15 +766,10 @@ def group_chat(request, pk):
     if not group.user_set.filter(pk=request.user.pk).exists():
         messages.error(request, 'Ти не є членом цієї групи.')
         return redirect('notes_app:group_list')
-    try:
-        return render(request, 'notes_app/group_chat.html', {'group': group})
-    except Exception as _e:
-        import traceback, sys
-        tb = traceback.format_exc()
-        print(f"[VIEW ERROR group_chat] {_e}", flush=True)
-        print(tb, flush=True)
-        from django.http import HttpResponse
-        return HttpResponse(f"<pre>{tb}</pre>", status=500, content_type='text/html')
+    # Жодного try/except з поверненням traceback у відповідь тут бути не має:
+    # стек трейс у браузері — це розкриття внутрішньої структури застосунку.
+    # Помилки рендеру обробляє стандартний механізм Django (і логування).
+    return render(request, 'notes_app/group_chat.html', {'group': group})
 
 
 # ── Reminders API ─────────────────────────────────────────────────────────────
