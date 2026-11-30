@@ -138,6 +138,17 @@ class _DockerLiveServerMixin:
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
+        # LiveServer отримує запити з заголовком Host: WEB_HOST
+        # (host.docker.internal у CI). Відколи ALLOWED_HOSTS у settings —
+        # явний список, а не ['*'], цей хост треба дозволити на час тестів.
+        # Саме на час тестів: робочі settings не чіпаємо, після класу
+        # повертаємо список як був (див. tearDownClass).
+        from django.conf import settings as _dj_settings
+        cls._orig_allowed_hosts = list(_dj_settings.ALLOWED_HOSTS)
+        _dj_settings.ALLOWED_HOSTS = cls._orig_allowed_hosts + [
+            h for h in (_WEB_HOST, 'testserver')
+            if h and h not in cls._orig_allowed_hosts
+        ]
         if _WEB_HOST:
             cls.host = _WEB_HOST
             # ChannelsLiveServerTestCase pre-computes live_server_url as a string
@@ -148,6 +159,12 @@ class _DockerLiveServerMixin:
                 cls.live_server_url = cls.live_server_url.replace(
                     '0.0.0.0', _WEB_HOST, 1
                 )
+
+    @classmethod
+    def tearDownClass(cls):
+        from django.conf import settings as _dj_settings
+        _dj_settings.ALLOWED_HOSTS = cls._orig_allowed_hosts
+        super().tearDownClass()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
