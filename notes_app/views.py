@@ -415,7 +415,9 @@ def todo_item_add(request, list_pk):
 def todo_item_toggle(request, pk):
     item = get_object_or_404(TodoItem, pk=pk)
     todo = item.todo_list
-    if todo.user != request.user and not todo.shared_with.filter(pk=request.user.pk).exists():
+    # Права на айтеми — тільки через selectors.user_can_edit_todo_items:
+    # єдина модель collaborator'а, а не локальна перевірка в кожній view.
+    if not selectors.user_can_edit_todo_items(request.user, todo):
         raise Http404
     if request.method == 'POST':
         services.toggle_todo_item(item)
@@ -424,7 +426,9 @@ def todo_item_toggle(request, pk):
 
 @login_required
 def todo_item_delete(request, pk):
-    item = get_object_or_404(TodoItem, pk=pk, todo_list__user=request.user)
+    item = get_object_or_404(TodoItem, pk=pk)
+    if not selectors.user_can_edit_todo_items(request.user, item.todo_list):
+        raise Http404
     list_pk = item.todo_list_id
     if request.method == 'POST':
         services.delete_todo_item(item)
@@ -575,7 +579,9 @@ def shop_item_add(request, list_pk):
 def shop_item_toggle(request, pk):
     item = get_object_or_404(ShopItem, pk=pk)
     sl = item.shopping_list
-    if sl.user != request.user and not sl.shared_with.filter(pk=request.user.pk).exists():
+    # Collaborator для shopping — власник, shared або учасник групи списку
+    # (selectors.user_can_edit_shopping_items). Раніше група тут губилася.
+    if not selectors.user_can_edit_shopping_items(request.user, sl):
         raise Http404
     if request.method == 'POST':
         services.toggle_shop_item_purchased(item)
@@ -584,7 +590,9 @@ def shop_item_toggle(request, pk):
 
 @login_required
 def shop_item_delete(request, pk):
-    item = get_object_or_404(ShopItem, pk=pk, shopping_list__user=request.user)
+    item = get_object_or_404(ShopItem, pk=pk)
+    if not selectors.user_can_edit_shopping_items(request.user, item.shopping_list):
+        raise Http404
     list_pk = item.shopping_list_id
     if request.method == 'POST':
         services.delete_shop_item(item)
