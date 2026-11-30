@@ -1303,7 +1303,7 @@ class GroupShoppingListPermissionsTest(TestCase):
         self.client.force_login(self.member)
         resp = self.client.post(
             reverse("notes_app:shop_item_add", args=[self.shop.pk]),
-            {"name": "Молоко"},
+            {"name": "Молоко", "quantity": "1", "unit": "шт"},
         )
         self.assertEqual(resp.status_code, 302)
         self.assertTrue(self.shop.items.filter(name="Молоко").exists())
