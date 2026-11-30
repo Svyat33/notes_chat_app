@@ -79,6 +79,25 @@ SELENIUM_REMOTE_URL = os.environ.get("SELENIUM_REMOTE_URL")
 # Локально: порожній рядок (server bind = 0.0.0.0 не потрібен, Selenium у тому ж процесі).
 _WEB_HOST = os.environ.get("WEB_HOST", "")
 
+# ALLOWED_HOSTS для LiveServer-тестів: браузер ходить на Host: WEB_HOST,
+# і Django має цей хост дозволити. Для StaticLiveServer (той самий процес)
+# це робить міксин у setUpClass, але ChannelsLiveServerTestCase запускає
+# Daphne ОКРЕМИМ процесом, який читає settings зі змінних середовища —
+# правка settings у цьому процесі туди не доходить. Тому WEB_HOST
+# дописується в DJANGO_ALLOWED_HOSTS тут, на імпорті модуля, —
+# до того, як Daphne стартує в setUpClass.
+if _WEB_HOST:
+    _hosts = [
+        h.strip()
+        for h in os.environ.get(
+            "DJANGO_ALLOWED_HOSTS", "localhost,127.0.0.1"
+        ).split(",")
+        if h.strip()
+    ]
+    if _WEB_HOST not in _hosts:
+        _hosts.append(_WEB_HOST)
+    os.environ["DJANGO_ALLOWED_HOSTS"] = ",".join(_hosts)
+
 
 def _make_headless_driver():
     """
