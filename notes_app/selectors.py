@@ -112,9 +112,41 @@ def get_shopping_list_detail(user, pk):
     try:
         return ShoppingList.objects.prefetch_related(
             'items', 'shared_with'
-        ).get(Q(user=user) | Q(shared_with=user), pk=pk)
+        ).get(
+            Q(user=user) | Q(shared_with=user) | Q(group__in=user.groups.all()),
+            pk=pk,
+        )
     except ShoppingList.DoesNotExist:
         return None
+
+
+# ── Модель прав на айтеми ─────────────────────────────────────────────────────
+# Єдине місце, де вирішується, хто може змінювати айтеми списку.
+# Раніше кожна view відповідала на це питання по-своєму — і відповіді
+# роз'їжджалися: shared-користувач міг додавати й тогглити, але не видаляти;
+# учасник групи бачив груповий список, але не міг чіпати його айтеми взагалі.
+#
+# Модель: айтеми змінює collaborator — власник, той, кому список розшарили,
+# або (для shopping) учасник групи, якій належить список. Сам список
+# (перейменувати, розшарити, видалити) — тільки власник; це перевіряють
+# відповідні view самі, як і раніше.
+
+def user_can_edit_todo_items(user, todo_list):
+    """Чи може user додавати/тогглити/видаляти айтеми цього todo-списку."""
+    return (
+        todo_list.user_id == user.pk
+        or todo_list.shared_with.filter(pk=user.pk).exists()
+    )
+
+
+def user_can_edit_shopping_items(user, shopping_list):
+    """Чи може user додавати/тогглити/видаляти айтеми цього shopping-списку."""
+    if user_can_edit_todo_items(user, shopping_list):
+        return True
+    return (
+        shopping_list.group_id is not None
+        and user.groups.filter(pk=shopping_list.group_id).exists()
+    )
 
 
 def get_pending_reminders():
