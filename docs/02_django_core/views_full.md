@@ -1,33 +1,32 @@
 # Django Views — FBV та CBV
 
-> **Де ти зараз у системі знань:**
-> `RELATIONAL_DB_FOUNDATIONS` → `DJANGO_ORM_DEEP` → `DJANGO_FORMS` → **`DJANGO_VIEWS`** ← ти тут
->
-> View — це точка де HTTP-запит зустрічається з твоєю бізнес-логікою.
-> Django отримує request і повертає response. Все інше — деталі реалізації.
+## Три болі, через які ти сюди прийшов
 
----
+**Біль №1. View на 200 рядків.** Спочатку все було чесно: одна функція —
+список нотаток. Потім у неї переїхав пошук, потім фільтр за тегами, потім
+перевірка прав, потім «а давай ще статистику в контекст». Через пів року
+цю функцію боїшся чіпати: у ній змішалися SQL, бізнес-правила й рендер,
+і будь-яка правка ламає щось неочікуване в іншому кінці.
 
-## Навігація
+**Біль №2. П'ять копій одного коду.** List, Detail, Create, Update, Delete —
+для кожної моделі. Відрізняються вони назвою моделі й двома рядками,
+а решта — копіпаст. Змінив логіку в одному місці — забудь оновити
+в чотирьох інших, і отримаєш п'ять трохи різних поведінок.
 
-| Розділ | Що всередині |
-|--------|--------------|
-| [1. Контракт View](#1-контракт-view) | HttpRequest → callable → HttpResponse |
-| [2. Lifecycle запиту](#2-lifecycle-запиту) | URL dispatch → View → Response |
-| [3. FBV — функціональні представлення](#3-fbv--функціональні-представлення) | def view, GET/POST, форми, декоратори |
-| [4. CBV — класові представлення](#4-cbv--класові-представлення) | dispatch(), as_view(), class attributes |
-| [5. Generic Views](#5-generic-views) | ListView, DetailView, CreateView, UpdateView, DeleteView |
-| [6. Mixins](#6-mixins) | LoginRequiredMixin, UserPassesTestMixin, кастомні |
-| [7. Форми у Views](#7-форми-у-views) | FBV + Form, FormView, CreateView |
-| [8. Декорування CBV](#8-декорування-cbv) | method_decorator, LoginRequiredMixin vs @decorator |
-| [9. Вибір FBV vs CBV](#9-вибір-fbv-vs-cbv) | Коли що використовувати |
-| [10. Антипатерни](#10-антипатерни) | Fat View, ORM у View, логіка в шаблоні |
+**Біль №3. Кожна view помирає по-своєму.** В одній view помилка — це
+try/except із чесним 500. У другій — traceback прямо у відповідь,
+«щоб легше дебажити». У третій — мовчазний return із порожньою сторінкою.
+Користувач бачить три різні формати відмови, логів або немає, або вони
+в трьох форматах, а єдиного місця, де помилки обробляються однаково,
+у проєкті не існує. Ця глава — про view, у якій немає нічого зайвого:
+ні кухні, ні копіпасту, ні власної обробки помилок.
 
 ---
 
 ## 1. Контракт View
 
-Django View — це **Python callable** (функція або метод класу) що дотримується одного контракту:
+View — це **Python callable** (функція або метод класу), що дотримується
+одного контракту:
 
 ```
 HttpRequest  →  [ callable ]  →  HttpResponse
@@ -38,11 +37,9 @@ HttpRequest  →  [ callable ]  →  HttpResponse
 ```python
 from django.http import HttpRequest, HttpResponse
 
-# Мінімальна можлива View — функція:
 def hello(request: HttpRequest) -> HttpResponse:
     return HttpResponse("Hello!")
 
-# Клас-еквівалент:
 from django.views import View
 
 class HelloView(View):
@@ -50,65 +47,28 @@ class HelloView(View):
         return HttpResponse("Hello!")
 ```
 
-> **Ключова думка:** View не знає про SQL, не знає про бізнес-логіку, не тримає стан.
-> View лише: (1) отримує запит, (2) делегує роботу в selector/service, (3) повертає відповідь.
+Далі починається дисципліна, і вона важливіша за контракт. Найточніша
+аналогія для view — **офіціант**. Офіціант приймає замовлення, перевіряє,
+чи є у відвідувача право сидіти за цим столиком, передає замовлення
+на кухню і приносить готову страву. Офіціант не готує. Якщо офіціант
+починає готувати — у залі хаос, на кухні хаос, а клієнт чекає.
 
-```mermaid
-graph LR
-    A["HttpRequest<br>(request)"] --> B["View<br>(callable)"]
-    B --> C["HttpResponse<br>(HTML / JSON / redirect)"]
-    B -.->|delegate| D["selectors.py<br>(READ)"]
-    B -.->|delegate| E["services.py<br>(WRITE)"]
-
-    classDef step     fill:#eceff1,stroke:#546e7a,stroke-width:1px;
-    classDef success  fill:#e8f5e9,stroke:#2e7d32,stroke-width:2px;
-
-    class A,B,C step;
-    class D,E success;
-```
+Тому view робить рівно три речі: (1) отримує запит і дістає з нього
+параметри, (2) делегує роботу — читання в `selectors.py`, запис
+у `services.py`, (3) повертає відповідь. Ні SQL, ні бізнес-правил,
+ні стану між запитами. Коли view починає «готувати» — це біль №1,
+ти вже знаєш, чим він закінчується.
 
 ---
 
 ## 2. Lifecycle запиту
 
-### Повний шлях від браузера до відповіді
+Запит проходить такий шлях: браузер → middleware (CSRF, сесія, auth) →
+URLconf → view → selector/service → БД → відповідь. Для GET це читання
+і рендер, для POST — форма, валідація і redirect (чому redirect —
+у розділі 3.2, це важливо).
 
-```mermaid
-sequenceDiagram
-    participant Browser as Браузер
-    participant Middleware as Middleware Stack
-    participant URLconf as urls.py
-    participant View as views.py
-    participant Service as services / selectors
-    participant DB as PostgreSQL
-
-    Browser->>Middleware: HTTP Request
-    Middleware->>Middleware: CSRF / Session / Auth checks
-    Middleware->>URLconf: request (перевірений)
-    URLconf->>View: view(request, **url_kwargs)
-
-    alt GET запит
-        View->>Service: selectors.get_user_notes(user)
-        Service->>DB: SELECT ...
-        DB-->>Service: rows
-        Service-->>View: QuerySet
-        View->>Browser: render(template, context) → 200 HTML
-    else POST запит
-        View->>View: form = NoteForm(request.POST)
-        View->>View: form.is_valid()
-        alt valid
-            View->>Service: services.create_note(...)
-            Service->>DB: INSERT ...
-            DB-->>Service: created object
-            Service-->>View: Note
-            View->>Browser: redirect('note_detail', pk) → 302
-        else invalid
-            View->>Browser: render(form with errors) → 200
-        end
-    end
-```
-
-### URL Dispatch — як Django знаходить View
+URLconf — це диспетчер: він не виконує роботу, а знаходить, кому її віддати.
 
 ```python
 # notes_project/urls.py  — головний роутер
@@ -135,33 +95,19 @@ urlpatterns = [
 ]
 ```
 
-```mermaid
-flowchart TD
-    A["GET /notes/42/edit/"] --> B[Django URL Dispatcher]
-    B --> C{Збіг з urlpatterns?}
-    C -->|"path('', include(...))"| D[notes_app URLs]
-    D -->|"path('notes/42/edit/', ...)"| E["views.note_edit(request, pk=42)"]
-    C -->|Немає збігу| F["404 Not Found"]
-    E --> G["get_object_or_404(Note, pk=42, user=request.user)"]
-    G -->|Знайдено| H["render form"]
-    G -->|Не знайдено| F
-
-    classDef step     fill:#eceff1,stroke:#546e7a,stroke-width:1px;
-    classDef decision fill:#e3f2fd,stroke:#1565c0,stroke-width:2px;
-    classDef success  fill:#e8f5e9,stroke:#2e7d32,stroke-width:2px;
-    classDef error    fill:#ffebee,stroke:#c62828,stroke-width:3px;
-
-    class A,B,D,E,G step;
-    class C decision;
-    class H success;
-    class F error;
-```
+Пройди один запит ногами: `GET /notes/42/edit/`. Django відрізає порожній
+префікс головного роутера, app-роутер збігається з `notes/<int:pk>/edit/`,
+`42` перетворюється на `pk=42` — і викликається `note_edit(request, pk=42)`.
+Не збіглося жодного патерну — 404, і це відповідь самого Django,
+без твоєї участі.
 
 ---
 
 ## 3. FBV — Функціональні представлення
 
-FBV — це проста Python функція. Приймає `request` і повертає `HttpResponse`.
+FBV — це проста Python-функція. Приймає `request`, повертає `HttpResponse`.
+Все. Саме тому FBV читається зверху вниз, як рецепт, і саме тому з неї
+починають.
 
 ### 3.1 Базова анатомія FBV
 
@@ -172,30 +118,28 @@ from django.contrib.auth.decorators import login_required
 from django.contrib import messages
 
 from .models import Note
-from .forms import NoteForm
+from .forms import NoteForm, NoteSearchForm
 from . import selectors, services
 
 
-@login_required                             # ← декоратор: перевіряє аутентифікацію
+@login_required
 def note_list(request):
     """
     GET /notes/  → список нотаток з фільтрами.
-
-    View робить рівно три речі:
-    1. Читає параметри з request
-    2. Делегує в selector
-    3. Рендерить шаблон
+    Три кроки: параметри → selector → render.
     """
-    # 1. Параметри з URL query string: /notes/?q=python&tag=5
-    search = request.GET.get('q', '').strip()
-    tag_id = request.GET.get('tag')
+    # Query string — такий самий недовірений ввід, як POST. Тому параметри
+    # йдуть через форму-валідатор, а не читаються руками з request.GET.
+    filters = NoteSearchForm(request.GET)
+    search = filters.cleaned_data.get('q', '') if filters.is_valid() else ''
 
-    # 2. Читання через Selector — не прямий ORM у View!
+    # Читання — тільки через selector. Прямий ORM у view — антипатерн
+    # із розділу 10, і він завжди починається з «та це один запит, швидко».
     notes     = selectors.get_user_notes(request.user, search=search or None)
     notebooks = selectors.get_user_notebooks(request.user)
     tags      = selectors.get_user_tags(request.user)
 
-    # 3. Render: QuerySet ще лінивий — SQL виконається тут під час рендеру
+    # QuerySet ще лінивий: SQL виконається під час рендеру шаблону.
     return render(request, 'notes_app/note_list.html', {
         'notes':     notes,
         'notebooks': notebooks,
@@ -204,36 +148,52 @@ def note_list(request):
     })
 ```
 
+Тим, хто прийшов із FastAPI, це місце ріже око: де валідируюча модель
+для параметрів? У Django її роль грає форма — і для GET-параметрів теж.
+`request.GET.get('q')` без валідації — це той самий гріх, що
+`request.POST['title']` без форми: типи не перевірені, сміття з URL
+потрапляє прямо в selector. Форма тут не «про HTML», вона про кордон довіри.
+
 ### 3.2 GET/POST розгалуження та PRG патерн
 
-```mermaid
-flowchart TD
-    A[HTTP Request] --> B{request.method?}
-    B -->|GET| C["form = NoteForm(user=request.user)<br>— порожня форма"]
-    B -->|POST| D["form = NoteForm(request.POST, user=request.user)<br>— зв'язана форма"]
-    C --> Z["render(request, template, form) → 200"]
-    D --> E{form.is_valid?}
-    E -->|True| F["services.create_note(user, **cleaned_data)"]
-    F --> G["redirect('note_detail', pk=note.pk) → 302<br>PRG: F5 безпечний!"]
-    E -->|False| Z
+Спочатку — чим view годує сервіс. Не розсипом полів у kwargs:
 
-    classDef step     fill:#eceff1,stroke:#546e7a,stroke-width:1px;
-    classDef decision fill:#e3f2fd,stroke:#1565c0,stroke-width:2px;
-    classDef success  fill:#e8f5e9,stroke:#2e7d32,stroke-width:2px;
+```python
+# services.py: дані для створення — окремий об'єкт.
+@dataclass
+class NoteCreateData:
+    title: str
+    content: str = ''
+    priority: int = 1
+    tag_ids: list[int] = field(default_factory=list)
 
-    class A,C,D,F,Z step;
-    class B,E decision;
-    class G success;
+    @classmethod
+    def from_form(cls, form):
+        """Форма валідує; датаклас несе вже чисті дані далі."""
+        cd = form.cleaned_data
+        return cls(
+            title=cd['title'],
+            content=cd.get('content', ''),
+            priority=cd.get('priority', 1),
+            tag_ids=[t.id for t in cd.get('tags', [])],
+        )
 ```
+
+Чому не kwargs і чому не сама форма. Kwargs із полями — це розмазана
+сигнатура: додав нотатці нове поле — переписуєш усі точки виклику сервісу.
+Саму форму в сервіс тягнути теж не треба: сервісний шар почне залежати
+від шару форм, а сервіс викликають ще й із команд, тестів і API.
+Датаклас — це кордон: форма валідує, датаклас несе, сервіс працює.
 
 ```python
 @login_required
 def note_create(request):
     """
-    GET  /notes/new/ → показати порожню форму
+    GET  /notes/new/ → порожня форма
     POST /notes/new/ → обробити і зберегти
 
-    PRG (Post / Redirect / Get) — стандартний патерн для форм.
+    PRG (Post / Redirect / Get): після успішного POST — завжди redirect.
+    Інакше F5 у браузері повторить POST, і нотатка створиться вдруге.
     """
     if request.method == 'POST':
         form = NoteForm(request.POST, user=request.user)
@@ -241,17 +201,14 @@ def note_create(request):
         if form.is_valid():
             note = services.create_note(
                 user=request.user,
-                title=form.cleaned_data['title'],
-                content=form.cleaned_data.get('content', ''),
-                priority=form.cleaned_data.get('priority', 1),
-                tag_ids=[t.id for t in form.cleaned_data.get('tags', [])],
+                data=NoteCreateData.from_form(form),
             )
             messages.success(request, f'Нотатку "{note.title}" створено!')
-            return redirect('notes_app:note_detail', pk=note.pk)  # ← PRG!
-        # is_valid=False → падаємо до render нижче (форма з помилками)
+            return redirect('notes_app:note_detail', pk=note.pk)
+        # is_valid=False → падаємо до render нижче, форма покаже помилки
 
     else:
-        form = NoteForm(user=request.user)    # GET: порожня форма
+        form = NoteForm(user=request.user)
 
     return render(request, 'notes_app/note_form.html', {
         'form':   form,
@@ -260,14 +217,26 @@ def note_create(request):
     })
 ```
 
+Запам'ятай цю форму функції тілом: GET — порожня форма, POST — зв'язана,
+валідна — сервіс і redirect, невалідна — той самий render внизу.
+Половина всіх FBV у світі — це вона з іншими іменами.
+
+І так, `request.method == 'POST'` — порівняння з рядком, буквально.
+Константи чи прапорця для цього в Django немає, і документація пише
+саме так. У FastAPI питання не виникає, бо метод розрізає роутер —
+окремий ендпоінт на кожен метод. FBV розгалужує руками, і це одна
+з дрібних незручностей, за усунення яких CBV беруть свою плату (розділ 4).
+
 ### 3.3 get_object_or_404 та перевірка прав
+
+Найважливіший рядок цього розділу — не про 404, а про `user=request.user`:
 
 ```python
 @login_required
 def note_edit(request, pk):
-    # get_object_or_404:
-    #   якщо не знайдено → 404 Not Found (не 500 Internal Server Error)
-    #   user=request.user → перевіряємо що це НАША нотатка (не чужа!)
+    # pk приходить із URL, тобто від користувача. Без фільтра за user
+    # будь-хто залогінений редагує чужу нотатку, просто підібравши pk.
+    # З фільтром чужий об'єкт просто «не існує» → чесний 404.
     note = get_object_or_404(Note, pk=pk, user=request.user)
 
     if request.method == 'POST':
@@ -275,12 +244,10 @@ def note_edit(request, pk):
         if form.is_valid():
             services.update_note(
                 note,
-                title=form.cleaned_data['title'],
-                content=form.cleaned_data.get('content', ''),
+                data=NoteCreateData.from_form(form),
             )
             return redirect('notes_app:note_detail', pk=note.pk)
     else:
-        # instance=note → форма попередньо заповнена поточними даними
         form = NoteForm(instance=note, user=request.user)
 
     return render(request, 'notes_app/note_form.html', {
@@ -297,9 +264,8 @@ def note_delete(request, pk):
     GET  /notes/42/delete/ → сторінка підтвердження
     POST /notes/42/delete/ → видалення → redirect
 
-    Чому тільки POST для видалення?
-    Браузери, боти, пошукові системи автоматично переходять за GET-посиланнями.
-    GET /notes/42/delete/ при кліку на посилання → нотатка зникає без підтвердження!
+    Видалення — тільки POST. Браузери, боти й префетчери ходять
+    за GET-посиланнями самі; GET-видалення одного дня спрацює без людини.
     """
     note = get_object_or_404(Note, pk=pk, user=request.user)
 
@@ -312,17 +278,20 @@ def note_delete(request, pk):
     return render(request, 'notes_app/note_confirm_delete.html', {'note': note})
 ```
 
+Уточнення про «тільки POST»: це правило HTML-світу, де форма фізично
+вміє лише GET і POST. В API видалення робиться чесним методом DELETE —
+у DRF це окремий метод view, і жоден POST там не потрібен.
+
 ### 3.4 Декоратори для FBV
 
 ```python
 from django.contrib.auth.decorators import login_required, permission_required
 from django.views.decorators.http import require_POST, require_http_methods
 
-# @login_required: якщо не залогінений → redirect на login page
 @login_required
 def note_list(request): ...
 
-# @require_POST: дозволяє тільки POST → 405 Method Not Allowed для інших
+# Тільки POST, решті методів — 405:
 @login_required
 @require_POST
 def note_delete_api(request, pk):
@@ -330,11 +299,10 @@ def note_delete_api(request, pk):
     services.delete_note(note)
     return redirect('notes_app:note_list')
 
-# Кілька методів:
 @require_http_methods(["GET", "POST"])
 def note_form_view(request): ...
 
-# @permission_required: перевіряє конкретний дозвіл Django
+# Конкретний дозвіл Django, а не просто «залогінений»:
 @permission_required('notes_app.can_moderate')
 def moderation_view(request): ...
 ```
@@ -345,54 +313,54 @@ def moderation_view(request): ...
 
 ### 4.1 Навіщо CBV існують
 
-FBV мають проблему: **шаблонна логіка повторюється**. Кожна CRUD-view містить однакову структуру:
+Повернімося до болю №2. Подивись на ці три FBV чесно: вони ж однакові.
 
 ```python
-# FBV для List — завжди однаково:
 def note_list(request):
     qs = Note.objects.filter(user=request.user)
     return render(request, 'note_list.html', {'notes': qs})
 
-# FBV для Detail — майже однаково:
 def note_detail(request, pk):
-    note = get_object_or_404(Note, pk=pk)
+    note = get_object_or_404(Note, pk=pk, user=request.user)
     return render(request, 'note_detail.html', {'note': note})
 
-# FBV для Delete — знову та сама структура...
 def note_delete(request, pk):
-    note = get_object_or_404(Note, pk=pk)
+    # user=request.user — обов'язково і тут: без нього видалити нотатку
+    # зможе будь-хто залогінений, просто підібравши pk.
+    note = get_object_or_404(Note, pk=pk, user=request.user)
     if request.method == 'POST':
         note.delete()
         return redirect('note_list')
     return render(request, 'confirm_delete.html', {'note': note})
 ```
 
-CBV вирішують це через **ООП**: успадкування, перевизначення методів, mixins.
+CBV — це відповідь ООП на цю копіпасту: спільне виноситься в базовий клас,
+відмінне лишається в нащадках, поведінка збирається з mixins. Відповідь
+чесна, але не безкоштовна — ціну розберемо в розділі 9, спочатку механіка.
 
 ### 4.2 dispatch() — серце CBV
 
-Коли запит приходить до CBV, Django викликає `dispatch()`. Це **маршрутизатор HTTP-методів**:
+Коли запит приходить до CBV, Django викликає `dispatch()` — маршрутизатор
+HTTP-методів усередині класу:
 
 ```
 HTTP Request → as_view() → dispatch() → get() / post() / put() / delete()
 ```
 
 ```python
-# Спрощена внутрішня реалізація View.dispatch():
+# Спрощена внутрішня реалізація View:
 class View:
     http_method_names = ['get', 'post', 'put', 'patch', 'delete', 'head', 'options']
 
     @classmethod
     def as_view(cls, **initkwargs):
-        """Повертає функцію-обгортку для urls.py."""
         def view(request, *args, **kwargs):
-            self = cls(**initkwargs)         # ← новий екземпляр для кожного запиту!
+            self = cls(**initkwargs)  # новий екземпляр на КОЖЕН запит
             self.setup(request, *args, **kwargs)
             return self.dispatch(request, *args, **kwargs)
         return view
 
     def dispatch(self, request, *args, **kwargs):
-        """Маршрутизує на відповідний метод класу за HTTP-методом."""
         method_name = request.method.lower()
         if method_name in self.http_method_names:
             handler = getattr(self, method_name, self.http_method_not_allowed)
@@ -401,30 +369,10 @@ class View:
         return handler(request, *args, **kwargs)
 ```
 
-```mermaid
-flowchart TD
-    A["HTTP POST /notes/new/"] --> B["URLconf: NoteCreateView.as_view()"]
-    B --> C["View.__init__() — новий екземпляр"]
-    C --> D["View.setup(request, *args, **kwargs)"]
-    D --> E["View.dispatch(request)"]
-    E --> F{request.method.lower?}
-    F -->|get| G["View.get(request)"]
-    F -->|post| H["View.post(request)"]
-    F -->|delete| I["View.delete(request)"]
-    F -->|Не визначений| J["405 Method Not Allowed"]
-    G --> K["HttpResponse"]
-    H --> K
-
-    classDef step     fill:#eceff1,stroke:#546e7a,stroke-width:1px;
-    classDef decision fill:#e3f2fd,stroke:#1565c0,stroke-width:2px;
-    classDef success  fill:#e8f5e9,stroke:#2e7d32,stroke-width:2px;
-    classDef error    fill:#ffebee,stroke:#c62828,stroke-width:3px;
-
-    class A,B,C,D,E,G,H,I step;
-    class F decision;
-    class K success;
-    class J error;
-```
+Два факти, які з цього випливають і які треба тримати в голові завжди.
+Перший: екземпляр CBV живе один запит — `self` не можна використовувати
+як сховище між запитами, це не синглтон. Другий: немає методу під
+HTTP-метод — немає відповіді, Django поверне 405 сам.
 
 ### 4.3 FBV → CBV: порівняння
 
@@ -444,13 +392,13 @@ from django.views import View
 from django.contrib.auth.mixins import LoginRequiredMixin
 
 class NoteListView(LoginRequiredMixin, View):
-    template_name = 'note_list.html'     # ← class attribute
+    template_name = 'note_list.html'
 
-    def get(self, request):              # ← окремий метод для GET
+    def get(self, request):
         notes = selectors.get_user_notes(request.user)
         return render(request, self.template_name, {'notes': notes})
-    # POST → 405 автоматично (немає методу post())
-    # auth → LoginRequiredMixin (немає if is_authenticated)
+    # POST → 405 автоматично: методу post() просто немає.
+    # Auth → LoginRequiredMixin: жодного if вручну.
 ```
 
 ### 4.4 as_view() — підключення до URL
@@ -464,22 +412,20 @@ urlpatterns = [
     # FBV — передаємо функцію напряму:
     path('notes/', views.note_list, name='note_list'),
 
-    # CBV — обов'язково викликаємо .as_view():
+    # CBV — тільки через .as_view(), сам клас у path не кладуть:
     path('notes/', NoteListView.as_view(), name='note_list'),
 
-    # as_view() приймає class attributes як kwargs:
+    # as_view() приймає class attributes як kwargs — перевизначення
+    # для одного конкретного URL, клас при цьому не чіпаємо:
     path('notes/', NoteListView.as_view(template_name='custom_list.html')),
-    #                                    ↑ override атрибута для цього URL
 ]
 ```
 
 ### 4.5 Перевизначення class attributes
 
 ```python
-# Успадкування дозволяє змінювати поведінку без редагування батьківського класу:
-
 class BaseUserView(LoginRequiredMixin, View):
-    """Базовий клас для всіх views що вимагають user фільтрацію."""
+    """Базовий клас для views, яким потрібна фільтрація за user."""
     model = None
 
     def get_queryset(self):
@@ -491,7 +437,7 @@ class NoteListView(BaseUserView):
     template_name = 'note_list.html'
 
     def get_queryset(self):
-        # Розширюємо батьківський — + оптимізація
+        # Батьківський queryset + оптимізація саме для цього списку:
         return super().get_queryset().select_related('notebook').prefetch_related('tags')
 
     def get(self, request):
@@ -506,14 +452,17 @@ class NotebookListView(BaseUserView):
         return render(request, self.template_name, {'notebooks': self.get_queryset()})
 ```
 
+Ось вона, вигода CBV у чистому вигляді: фільтр за user написаний один раз,
+а не в кожній view. Запам'ятай це відчуття — у розділі 9 ми зважимо його
+проти ціни.
+
 ---
 
 ## 5. Generic Views
 
-Django надає вбудовані CBV для найпоширеніших CRUD-операцій.
-Вони містять **80% роботи автоматично** — ти тільки налаштовуєш.
-
-### Ієрархія Generic Views
+Якщо CBV — це «збери view сам із деталей», то Generic Views — готові
+вироби з заводу: Django вже написав List, Detail, Create, Update, Delete.
+Твоя робота — не писати логіку, а налаштувати: модель, шаблон, queryset.
 
 ```mermaid
 graph TD
@@ -534,6 +483,9 @@ graph TD
     class F,G success;
 ```
 
+Це єдина діаграма глави, яка заробляє своє місце: ієрархію в голові
+тримати важче, ніж на картинці.
+
 ### 5.1 ListView
 
 ```python
@@ -543,14 +495,15 @@ from django.contrib.auth.mixins import LoginRequiredMixin
 class NoteListView(LoginRequiredMixin, ListView):
     model = Note
     template_name = 'notes_app/note_list.html'
-    context_object_name = 'notes'           # ← ім'я у шаблоні (default: object_list)
-    paginate_by = 20                         # ← пагінація автоматично!
+    context_object_name = 'notes'           # ім'я у шаблоні (default: object_list)
+    paginate_by = 20                         # пагінація — автоматично
     ordering = ['-is_pinned', '-updated_at']
 
     def get_queryset(self):
         """
-        Перевизначаємо default queryset (Model.objects.all())
-        щоб фільтрувати по user і додати оптимізацію.
+        Default queryset — Model.objects.all(), тобто ЧУЖІ нотатки теж.
+        Перевизначати get_queryset() у multi-user застосунку — не
+        оптимізація, а обов'язок: фільтр за user і оптимізація запитів.
         """
         qs = Note.objects.filter(
             user=self.request.user,
@@ -564,18 +517,14 @@ class NoteListView(LoginRequiredMixin, ListView):
         return qs
 
     def get_context_data(self, **kwargs):
-        """Додаємо додаткові дані до контексту."""
-        context = super().get_context_data(**kwargs)   # ← 'notes' вже тут!
+        """Список уже в контексті від ListView; додаємо своє поруч."""
+        context = super().get_context_data(**kwargs)
         context['notebooks'] = selectors.get_user_notebooks(self.request.user)
         context['tags']      = selectors.get_user_tags(self.request.user)
         context['search']    = self.request.GET.get('q', '')
         return context
 
-# ListView автоматично:
-# 1. Викликає get_queryset()
-# 2. Передає result у context[context_object_name]
-# 3. Обробляє paginate_by → додає page_obj у контекст
-# 4. Рендерить template_name
+# ListView сам: get_queryset() → контекст → пагінація (page_obj) → render.
 ```
 
 ### 5.2 DetailView
@@ -589,16 +538,12 @@ class NoteDetailView(LoginRequiredMixin, DetailView):
     context_object_name = 'note'
 
     def get_queryset(self):
-        """Фільтруємо по user → автоматично 404 для чужих нотаток."""
+        """Фільтр за user: чужа нотатка для DetailView просто не існує → 404."""
         return Note.objects.filter(
             user=self.request.user
         ).select_related('notebook', 'user').prefetch_related('tags', 'reminders')
 
-# DetailView автоматично:
-# 1. Бере pk або slug з URL kwargs
-# 2. Викликає get_queryset().get(pk=pk) → або об'єкт або 404
-# 3. Передає об'єкт у context[context_object_name]
-# 4. Рендерить template_name
+# DetailView сам: pk з URL → get_queryset().get(pk=pk) → контекст → render.
 ```
 
 ### 5.3 CreateView
@@ -609,31 +554,28 @@ from django.urls import reverse_lazy
 
 class NoteCreateView(LoginRequiredMixin, CreateView):
     model = Note
-    form_class = NoteForm                              # ← наша форма
+    form_class = NoteForm
     template_name = 'notes_app/note_form.html'
-    success_url = reverse_lazy('notes_app:note_list') # ← після успіху
+    success_url = reverse_lazy('notes_app:note_list')
 
     def get_form_kwargs(self):
-        """Передаємо user у форму (для фільтрації queryset у полях)."""
+        """Нашій формі потрібен user (вона фільтрує поля за ним)."""
         kwargs = super().get_form_kwargs()
         kwargs['user'] = self.request.user
         return kwargs
 
     def form_valid(self, form):
-        """Викликається коли form.is_valid() == True."""
-        # Використовуємо Service замість form.save():
+        # Створення йде через Service, а не form.save(): бізнес-правила
+        # живуть у сервісі, інакше вони розмажуться по всіх точках входу.
+        # Дані — датакласом, як у FBV (розділ 3.2), а не розсипом полів.
         note = services.create_note(
             user=self.request.user,
-            title=form.cleaned_data['title'],
-            content=form.cleaned_data.get('content', ''),
-            priority=form.cleaned_data.get('priority', 1),
-            tag_ids=[t.id for t in form.cleaned_data.get('tags', [])],
+            data=NoteCreateData.from_form(form),
         )
         messages.success(self.request, f'Нотатку "{note.title}" створено!')
         return redirect('notes_app:note_detail', pk=note.pk)
 
     def form_invalid(self, form):
-        """Викликається коли form.is_valid() == False."""
         messages.error(self.request, 'Виправ помилки у формі.')
         return super().form_invalid(form)
 
@@ -643,11 +585,8 @@ class NoteCreateView(LoginRequiredMixin, CreateView):
         context['title'] = 'Нова нотатка'
         return context
 
-# CreateView автоматично:
-# GET  → get_form() → render з порожньою формою
-# POST → get_form(request.POST) → is_valid():
-#          True  → form_valid(form)  → success_url redirect
-#          False → form_invalid(form) → render з помилками
+# CreateView сам: GET → порожня форма; POST → is_valid() →
+# form_valid() / form_invalid(). Це той самий PRG, тільки не твоїми руками.
 ```
 
 ### 5.4 UpdateView
@@ -661,7 +600,6 @@ class NoteUpdateView(LoginRequiredMixin, UpdateView):
     template_name = 'notes_app/note_form.html'
 
     def get_queryset(self):
-        # Тільки свої нотатки — чужі → 404
         return Note.objects.filter(user=self.request.user)
 
     def get_form_kwargs(self):
@@ -672,8 +610,7 @@ class NoteUpdateView(LoginRequiredMixin, UpdateView):
     def form_valid(self, form):
         services.update_note(
             self.object,
-            title=form.cleaned_data['title'],
-            content=form.cleaned_data.get('content', ''),
+            data=NoteCreateData.from_form(form),
         )
         return redirect('notes_app:note_detail', pk=self.object.pk)
 
@@ -683,9 +620,8 @@ class NoteUpdateView(LoginRequiredMixin, UpdateView):
         context['title'] = f'Редагувати: {self.object.title}'
         return context
 
-# UpdateView ≈ CreateView але:
-# - get_queryset().get(pk=pk) для знаходження об'єкта
-# - GET → форма попередньо заповнена instance=self.object
+# UpdateView ≈ CreateView, тільки об'єкт спочатку знаходиться за pk,
+# а форма на GET приходить уже заповнена його даними.
 ```
 
 ### 5.5 DeleteView
@@ -702,33 +638,27 @@ class NoteDeleteView(LoginRequiredMixin, DeleteView):
         return Note.objects.filter(user=self.request.user)
 
     def form_valid(self, form):
-        """Перевизначаємо щоб використати Service і message."""
+        """Перевизначаємо заради Service і повідомлення користувачу."""
         title = self.object.title
         services.delete_note(self.object)
         messages.warning(self.request, f'Нотатку "{title}" видалено.')
         return redirect(self.success_url)
 
-# DeleteView автоматично:
-# GET  → render сторінки підтвердження
-# POST → self.object.delete() → redirect success_url
+# DeleteView сам: GET → сторінка підтвердження; POST → видалення → redirect.
 ```
 
-### Що Generic Views роблять автоматично
-
-| Generic View | Автоматично | Зазвичай перевизначають |
-|---|---|---|
-| `ListView` | `all()`, paginate, render | `get_queryset()` — фільтрація по user |
-| `DetailView` | `get(pk=pk)` → 404, render | `get_queryset()` — права доступу |
-| `CreateView` | GET форма, POST валідація, `form.save()` | `form_valid()` якщо потрібен Service |
-| `UpdateView` | GET заповнена форма, POST оновлення | `get_queryset()` + `form_valid()` |
-| `DeleteView` | GET підтвердження, POST видалення | `get_queryset()` + `form_valid()` |
+Зверни увагу, що відбувається в 5.3–5.5: щойно в проєкті є сервісний шар,
+ти починаєш перевизначати `form_valid()` у кожному Generic — і «автоматика»
+стискається до GET-обробки та пагінації. Це не вада коду вище. Це та сама
+ціна, про яку поговоримо в розділі 9.
 
 ---
 
 ## 6. Mixins
 
-Mixin — це клас що надає **одну конкретну поведінку** і не є самостійним view.
-Комбінується через **multiple inheritance** (множинне успадкування).
+Mixin — це клас, який дає **одну** поведінку і сам по собі view не є.
+Поведінки комбінуються множинним успадкуванням: auth — окремо,
+фільтрація — окремо, view — окремо.
 
 ### 6.1 Вбудовані auth mixins
 
@@ -739,26 +669,26 @@ from django.contrib.auth.mixins import (
     UserPassesTestMixin,
 )
 
-# LoginRequiredMixin: якщо не залогінений → redirect на login
+# Не залогінений → redirect на login, після логіну — назад (?next=...):
 class NoteListView(LoginRequiredMixin, ListView):
-    login_url = '/accounts/login/'       # ← куди redirect (default: settings.LOGIN_URL)
-    redirect_field_name = 'next'         # ← ?next=/notes/ щоб повернутись після логіну
+    login_url = '/accounts/login/'       # default: settings.LOGIN_URL
+    redirect_field_name = 'next'
     model = Note
     ...
 
 
-# PermissionRequiredMixin: перевіряє конкретний дозвіл
+# Конкретний дозвіл, а не факт логіну:
 class AdminNoteView(PermissionRequiredMixin, ListView):
     permission_required = 'notes_app.can_moderate'
     model = Note
 
 
-# UserPassesTestMixin: довільна логіка перевірки
+# Довільна перевірка — твоя функція вирішує:
 class OwnerOnlyNoteView(UserPassesTestMixin, DetailView):
     model = Note
 
     def test_func(self):
-        """Повертає True → доступ дозволений, False → 403 Forbidden."""
+        """True → доступ є, False → 403."""
         note = self.get_object()
         return self.request.user == note.user
 ```
@@ -766,50 +696,35 @@ class OwnerOnlyNoteView(UserPassesTestMixin, DetailView):
 ### 6.2 Правильний порядок MRO
 
 ```python
-# ✅ ПРАВИЛЬНО: Mixin ПЕРШИЙ, Generic View ОСТАННІЙ
+# ✅ Mixin ПЕРШИМ, Generic View — останнім:
 class NoteListView(LoginRequiredMixin, ListView):
     ...
 
-# ❌ НЕПРАВИЛЬНО: Generic View першим ламає MRO
+# ❌ Навпаки — зламаний MRO:
 class NoteListView(ListView, LoginRequiredMixin):
     ...
 ```
 
-```mermaid
-graph LR
-    A["NoteListView"] -->|MRO порядок| B["LoginRequiredMixin"]
-    B --> C["ListView"]
-    C --> D["View"]
-    D --> E["object"]
-
-    classDef step     fill:#eceff1,stroke:#546e7a,stroke-width:1px;
-    classDef success  fill:#e8f5e9,stroke:#2e7d32,stroke-width:2px;
-    classDef warning  fill:#fff8e1,stroke:#e65100,stroke-width:2px;
-
-    class A,D,E step;
-    class C success;
-    class B warning;
-```
-
-> **Чому:** Python MRO (C3 linearization) іде зліва направо.
-> `dispatch()` з `LoginRequiredMixin` має спрацювати ПЕРЕД `dispatch()` з `View`.
-> Тому Mixin завжди перший.
+Чому так: Python іде по MRO (C3-лінеаризація) зліва направо, і `dispatch()`
+із `LoginRequiredMixin` має спрацювати **перед** `dispatch()` базового
+`View`. Поставиш mixin другим — перевірка логіну просто не виконається,
+без жодної помилки. Це той рідкісний баг, який мовчить.
 
 ### 6.3 Кастомний Mixin
 
 ```python
 class UserQuerySetMixin:
     """
-    Автоматично фільтрує queryset по поточному user.
+    Фільтрує queryset за поточним user.
     Підключається до будь-якого Generic View з get_queryset().
     """
     def get_queryset(self):
         return super().get_queryset().filter(user=self.request.user)
 
 
-# Використання — один рядок замість get_queryset() у кожному view:
+# Один рядок у кожному view замість свого get_queryset() скрізь:
 class NoteListView(LoginRequiredMixin, UserQuerySetMixin, ListView):
-    model = Note        # get_queryset() автоматично фільтрує по user!
+    model = Note
 
 class NoteDetailView(LoginRequiredMixin, UserQuerySetMixin, DetailView):
     model = Note
@@ -819,29 +734,38 @@ class NoteDeleteView(LoginRequiredMixin, UserQuerySetMixin, DeleteView):
     success_url = reverse_lazy('notes_app:note_list')
 ```
 
+Ось тут CBV-підхід справді гарний, і заперечувати це нема чого:
+правило «тільки свої об'єкти» записане один раз і підключається рядком.
+
 ### 6.4 Обмеження: один Generic View parent
 
 ```python
-# ❌ НЕ БУДЕ ПРАЦЮВАТИ: два Generic Views в одному класі
+# ❌ НЕ ПРАЦЮВАТИМЕ: два Generic Views в одному класі.
 class BadView(ListView, CreateView):
-    # Конфлікт методів get() і post() між ListView і CreateView
-    # MRO не вирішить — поведінка непередбачувана
+    # get() одного і post() іншого конфліктують; MRO це не «вирішить»,
+    # він просто вибере щось — і поведінка стане непередбачуваною.
     ...
 
-# ✅ Рішення 1: окремі класи
+# ✅ Окремі класи на окремі URL:
 class NoteListView(LoginRequiredMixin, ListView): ...
 class NoteCreateView(LoginRequiredMixin, CreateView): ...
 
-# ✅ Рішення 2: FBV для складних комбінацій (список + форма на одній сторінці)
+# ✅ Або FBV, коли на одній сторінці і список, і форма створення:
 @login_required
 def note_list_and_create(request):
     notes = selectors.get_user_notes(request.user)
     form = NoteForm(request.POST or None, user=request.user)
     if request.method == 'POST' and form.is_valid():
-        services.create_note(user=request.user, **form.cleaned_data)
+        services.create_note(
+            user=request.user,
+            data=NoteCreateData.from_form(form),
+        )
         return redirect('notes_app:note_list')
     return render(request, 'note_list_create.html', {'notes': notes, 'form': form})
 ```
+
+Другий варіант — не «відкат до примітиву». Це чесне визнання: сторінка
+«список + форма» не є стандартним CRUD, і Generic під неї не заточені.
 
 ---
 
@@ -876,17 +800,21 @@ sequenceDiagram
     end
 ```
 
+Ти цю діаграму вже бачив — у розділі 3.2, кодом. Вона тут одна на главу,
+бо саме форма — те місце, де послідовність викликів важливіша за текст.
+
 ```python
-# Стандартна структура FBV з формою — запам'ятай назавжди:
+# Та сама структура, що в 3.2, — вона і є стандартом:
 @login_required
 def note_create(request):
     if request.method == 'POST':
-        form = NoteForm(request.POST, user=request.user)    # ← bound form
+        form = NoteForm(request.POST, user=request.user)    # bound form
         if form.is_valid():
-            note = services.create_note(user=request.user, ...)
-            return redirect('notes_app:note_detail', pk=note.pk)  # ← PRG
+            note = services.create_note(
+                user=request.user, data=NoteCreateData.from_form(form))
+            return redirect('notes_app:note_detail', pk=note.pk)
     else:
-        form = NoteForm(user=request.user)                  # ← unbound form
+        form = NoteForm(user=request.user)                  # unbound form
 
     return render(request, 'template.html', {'form': form})
 ```
@@ -903,48 +831,25 @@ class NoteCreateFormView(LoginRequiredMixin, FormView):
     success_url = reverse_lazy('notes_app:note_list')
 
     def get_form_kwargs(self):
-        """Додаємо user у kwargs для форми."""
+        """Додаємо user у форму — вона фільтрує поля за ним."""
         kwargs = super().get_form_kwargs()
         kwargs['user'] = self.request.user
         return kwargs
 
     def form_valid(self, form):
-        """Автоматично викликається коли form.is_valid() == True."""
         services.create_note(
             user=self.request.user,
-            title=form.cleaned_data['title'],
+            data=NoteCreateData.from_form(form),
         )
-        return super().form_valid(form)  # ← redirect на success_url
+        return super().form_valid(form)  # redirect на success_url
 ```
 
-### 7.3 Внутрішній механізм FormView
+Механіка FormView — дзеркало FBV-патерну: GET → `get_form()` (unbound) →
+контекст → render; POST → `get_form()` (bound) → `is_valid()` →
+`form_valid()` / `form_invalid()`. Жодної магії: той самий PRG,
+розкладений по методах класу.
 
-```mermaid
-flowchart TD
-    A[HTTP Request] --> B{request.method?}
-    B -->|GET| C["get_form() → unbound form"]
-    B -->|POST| D["get_form() → bound form з request.POST"]
-    C --> E["get_context_data(form=form)"]
-    D --> F{"form.is_valid()?"}
-    F -->|True| G["form_valid(form)"]
-    F -->|False| H["form_invalid(form)"]
-    G --> I["redirect до success_url → 302"]
-    H --> J["get_context_data(form=form)"]
-    E --> K["render_to_response(context) → 200"]
-    J --> K
-
-    classDef step     fill:#eceff1,stroke:#546e7a,stroke-width:1px;
-    classDef decision fill:#e3f2fd,stroke:#1565c0,stroke-width:2px;
-    classDef success  fill:#e8f5e9,stroke:#2e7d32,stroke-width:2px;
-    classDef error    fill:#ffebee,stroke:#c62828,stroke-width:3px;
-
-    class A,C,D,E,J step;
-    class B,F decision;
-    class G,I,K success;
-    class H error;
-```
-
-### 7.4 FBV vs CBV для форм — порівняння
+### 7.3 FBV vs CBV для форм — порівняння
 
 | | FBV | FormView | CreateView |
 |---|---|---|---|
@@ -952,14 +857,18 @@ flowchart TD
 | POST bind | `form = Form(POST)` | автоматично | автоматично |
 | is_valid | `if form.is_valid()` | автоматично | автоматично |
 | success redirect | `redirect(...)` | `success_url` | `success_url` |
-| Flexibilty | максимальна | середня | мінімальна |
+| Гнучкість | максимальна | середня | мінімальна |
 | Читабельність | явна | ОО-стиль | декларативна |
+
+Читай таблицю знизу вгору: кожен крок до автоматики оплачується гнучкістю.
+Питання не «що краще», а «скільки нестандартного в твоїй формі».
 
 ---
 
 ## 8. Декорування CBV
 
-FBV декоруються через `@decorator`. CBV — складніше, бо це клас, не функція.
+FBV декорується просто: `@decorator` над функцією. CBV — клас, і в нього
+немає місця, куди декоратор «надіти», тому способів три.
 
 ### Спосіб 1: через URLconf (один екземпляр)
 
@@ -969,10 +878,9 @@ from django.contrib.auth.decorators import login_required
 from django.views.generic import TemplateView
 
 urlpatterns = [
-    # Декоратор застосовується тільки до цього URL:
+    # Декорується тільки цей URL, не весь клас:
     path('secret/', login_required(TemplateView.as_view(template_name='secret.html'))),
 ]
-# ⚠️ Не декорує весь клас — тільки цей конкретний URL
 ```
 
 ### Спосіб 2: method_decorator на dispatch (весь клас)
@@ -983,20 +891,18 @@ from django.contrib.auth.decorators import login_required
 from django.views.decorators.cache import never_cache
 from django.views.generic import TemplateView
 
-# Один декоратор — на клас:
 @method_decorator(login_required, name='dispatch')
 class ProtectedView(TemplateView):
     template_name = 'secret.html'
 
-# Кілька декораторів — список:
+# Кілька декораторів — списком, виконуються зліва направо:
 decorators = [never_cache, login_required]
 
 @method_decorator(decorators, name='dispatch')
 class ProtectedView(TemplateView):
     template_name = 'secret.html'
-# Порядок виконання: never_cache → login_required (зліва направо)
 
-# Або декорувати конкретний метод (не dispatch):
+# Можна і на окремий метод, але це вже хірургія:
 class NoteDetailView(DetailView):
     @method_decorator(login_required)
     def get(self, request, *args, **kwargs):
@@ -1006,15 +912,12 @@ class NoteDetailView(DetailView):
 ### Спосіб 3: LoginRequiredMixin (рекомендований для auth)
 
 ```python
-# Найчистіший спосіб для auth:
 from django.contrib.auth.mixins import LoginRequiredMixin
 
 class NoteListView(LoginRequiredMixin, ListView):
     model = Note
-    # LoginRequiredMixin перевизначає dispatch() автоматично — чистіше ніж декоратор
+    # Mixin перевизначає dispatch() сам — чистіше, ніж декоратор.
 ```
-
-### Порівняння підходів декорування
 
 | Спосіб | Код | Коли використовувати |
 |--------|-----|---------------------|
@@ -1026,41 +929,112 @@ class NoteListView(LoginRequiredMixin, ListView):
 
 ## 9. Вибір: FBV vs CBV
 
-```mermaid
-flowchart TD
-    A[Нова View потрібна] --> B{Стандартна CRUD?}
-    B -->|Список| C[ListView]
-    B -->|Деталь| D[DetailView]
-    B -->|Створення| E[CreateView]
-    B -->|Редагування| F[UpdateView]
-    B -->|Видалення| G[DeleteView]
-    B -->|Тільки форма| H[FormView]
-    B -->|ні| I{Складна бізнес-логіка?}
-    I -->|так| J[FBV — максимальний контроль]
-    I -->|Спільна поведінка для кількох views| K[CBV + Mixin]
-    I -->|Кілька форм на одній сторінці| J
-
-    classDef step     fill:#eceff1,stroke:#546e7a,stroke-width:1px;
-    classDef decision fill:#e3f2fd,stroke:#1565c0,stroke-width:2px;
-    classDef success  fill:#e8f5e9,stroke:#2e7d32,stroke-width:2px;
-
-    class A step;
-    class B,I decision;
-    class C,D,E,F,G,H,J,K success;
-```
-
 | Ситуація | Рекомендація |
 |----------|-------------|
 | CRUD зі стандартними шаблонами | Generic CBV |
-| Складна POST логіка | FBV або CBV + form_valid() |
 | Кілька форм на одній сторінці | FBV |
 | Потрібна спільна поведінка | CBV + Mixin |
 | API endpoint (JSON) | FBV або DRF APIView |
 | Навчання / читабельність | FBV |
 
+Зверни увагу, чого в таблиці немає: «складної логіки». Її в цьому виборі
+не існує як критерію. Логіки у view не має бути взагалі — ні в FBV,
+ні в CBV; вона живе в services, і її складність однаково не view вирішувати.
+Впливає тільки стандартність потоку та спільна поведінка.
+
+А тепер вердикт автора, без «залежить від ситуації».
+
+**Наш проєкт — повністю на FBV. Жодної CBV у `notes_app`.** І це
+не випадковість і не «не встигли переписати». Причина — архітектура:
+у нас читання живе в selectors, запис — у services, а view за дизайном
+тонка. Generic CBV розраховані на іншу архітектуру, де view сама ходить
+у модель через `get_queryset()` і `form.save()`. Щойно ти підключаєш
+сервісний шар, ти перевизначаєш `form_valid()` у кожному класі, переписуєш
+`get_queryset()` під selector — і за кілька ітерацій твій CBV перетворюється
+на ту саму FBV, тільки розмазану по методах класу й ланцюжку `super()`.
+Платиш за ООП повну ціну, а вигоду автоматики вже не отримуєш.
+
+**Коли вердикт змінюється.** Якщо сервісного шару немає і не планується,
+а застосунок — чесний CRUD (адмінки, внутрішні інструменти, довідники),
+Generic CBV виграють: менше коду, пагінація з коробки, mixins для прав.
+Там FBV — це писати руками те, що Django вже написав.
+
+Правило для себе сформулюй так: **є сервісний шар — FBV; немає і CRUD
+стандартний — Generic CBV; спільна поведінка без CRUD — CBV + Mixin.**
+Все інше — смак, а смак у продакшені не аргумент.
+
 ---
 
 ## 10. Антипатерни
+
+Почнемо з болю №3 — обробки помилок. Ось живий приклад із нашого ж
+проєкту, яким він був до ревью:
+
+```python
+def group_chat(request, pk):
+    # ...перевірка членства в групі...
+    try:
+        return render(request, 'notes_app/group_chat.html', {'group': group})
+    except Exception as e:
+        import traceback
+        tb = traceback.format_exc()
+        return HttpResponse(f"<pre>{tb}</pre>", status=500)
+```
+
+Сама ідея не злочинна: під час локальної розробки бачити трейс у браузері
+зручно, для навчання — тим паче. Проблема не в трейсі, а в тому, що цей
+код не знає, де він працює. У продакшені такий response віддає структуру
+застосунку будь-кому, хто зуміє спровокувати помилку: шляхи файлів,
+рядки коду, локальні змінні.
+
+Мінімальний фікс — позначити, що це тільки для дебагу, і перевірити флаг:
+
+```python
+    except Exception:
+        if settings.DEBUG:
+            import traceback
+            return HttpResponse(
+                f"<pre>{traceback.format_exc()}</pre>", status=500)
+        raise
+```
+
+Але це ліки, а не лікування: `if settings.DEBUG` у кожному except-блоці
+проєкту розмножується копіпастом і гарантовано десь забудеться.
+Правильний рівень — view взагалі не форматує помилки. Для очікуваних
+ситуацій кидається свій виняток, а єдина точка обробки — middleware:
+
+```python
+# middleware.py
+class ApiError(Exception):
+    """Очікувана помилка застосунку: безпечно показати користувачу."""
+    def __init__(self, message, status=400):
+        super().__init__(message)
+        self.message = message
+        self.status = status
+
+
+class ExceptionMiddleware:
+    def __init__(self, get_response):
+        self.get_response = get_response
+
+    def __call__(self, request):
+        return self.get_response(request)
+
+    def process_exception(self, request, exception):
+        if isinstance(exception, ApiError):
+            return JsonResponse(
+                {'error': exception.message}, status=exception.status)
+        logger.exception('Unhandled error on %s', request.path)
+        if settings.DEBUG:
+            return None  # None → Django покаже технічну сторінку сам
+        return render(request, '500.html', status=500)
+```
+
+Тепер умова DEBUG існує в одному місці, а не в кожній view, а неочікувані
+помилки йдуть у лог однаково з усього застосунку. Умова проста: view або
+повертає відповідь, або кидає виняток. Форматувати відмову — не її робота.
+
+Інші гріхи — без окремих історій, вони й так у кожного були:
 
 | Антипатерн | Що не так | Виправлення |
 |-----------|-----------|------------|
@@ -1069,9 +1043,26 @@ flowchart TD
 | Логіка у шаблоні | `{% if note.user.profile.settings.allow_pin %}` | Logic → View / Service |
 | Fat View | 200+ рядків у view функції | Розбити на Selector + Service + форми |
 | `.get()` без 404 | `Note.objects.get(pk=pk)` → 500 якщо нема | `get_object_or_404()` |
-| DELETE через GET | `GET /notes/delete/?pk=5` | Тільки POST для деструктивних операцій |
+| DELETE через GET | `GET /notes/delete/?pk=5` | POST у HTML-формах; в API — чесний метод DELETE |
 | `print()` в production | `print(request.POST)` | Django logging + Debug Toolbar |
 | `request.POST[key]` в ORM | Прямо в `Note.objects.create(title=request.POST['title'])` | Через форму → `cleaned_data` |
+
+Спільна ознака всіх восьми: кожен починається як «швидко, тільки тут,
+тільки раз». Антипатерн — це не поганий код, це хороша швидка правка,
+яку не прибрали вчасно.
+
+---
+
+## Висновки
+
+Після цієї глави ти вмієш:
+
+- написати FBV, яка робить три речі й не робить четвертої;
+- застосувати PRG так, щоб F5 не плодив дублі;
+- закрити чужий об'єкт фільтром за user і чесним 404;
+- зібрати той самий CRUD на Generic CBV і сказати, чим за це заплачено;
+- підключити auth mixin у правильному порядку MRO;
+- і головне — вибрати FBV чи CBV під свою архітектуру, а не під моду.
 
 ---
 
@@ -1086,7 +1077,7 @@ def my_view(request, pk):
     if request.method == 'POST':
         form = MyForm(request.POST, instance=obj)
         if form.is_valid():
-            services.update_my_object(obj, **form.cleaned_data)
+            services.update_my_object(obj, MyData.from_form(form))
             return redirect('my_app:detail', pk=obj.pk)
     else:
         form = MyForm(instance=obj)
